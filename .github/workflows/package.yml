@@ -1,47 +1,78 @@
-﻿name: Publish Package
-
-env:
-  Version: 0.1.0
-  NUGET_API_KEY: ${{secrets.NUGET_API_KEY}}
+name: Publish Nightly Package
 
 on:
   push:
     branches:
       - master
 
+permissions:
+  contents: read
+
 jobs:
-  publish-and-deploy:
+  package:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'ant-design-blazor'
-
+    outputs:
+      version: ${{ steps.version.outputs.value }}
     steps:
-      - name: Checkout 🛎️
-        uses: actions/checkout@v2
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v4
 
-      - name: Setup .NET SDKs
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            3.1.x
             5.0.x
             6.0.x
             7.0.x
             8.0.x
             9.0.x
+            10.0.x
+            11.0.x
 
-      - uses: actions/setup-node@v1
+      - uses: actions/setup-node@v4
         with:
-          node-version: '10.x'
+          node-version: 10.x
 
-      - name: Package Nightly Nuget 📦
+      - name: Resolve nightly version
+        id: version
         run: |
-          npm i
-          SUFFIX=`date "+%y%m%d%H%M%S"`
-          dotnet build
-          dotnet pack src/layout/src/AntDesign.ProLayout.csproj /p:PackageVersion=$Version-nightly-${SUFFIX} -c Release -o publish
+          VERSION="0.1.0-nightly-$(date -u +%y%m%d%H%M%S)"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to Nuget ✔
+      - name: Build and pack
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          dotnet nuget push publish/*.nupkg -s https://api.nuget.org/v3/index.json -k $NUGET_API_KEY --skip-duplicate
+          npm install
+          dotnet build -c Release
+          dotnet pack src/layout/src/AntDesign.ProLayout.csproj -p:PackageVersion="$PACKAGE_VERSION" -c Release -o artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts/*.nupkg
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    if: github.repository_owner == 'ant-design-blazor'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: artifacts
+
+      - name: NuGet login
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish package
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push artifacts/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
