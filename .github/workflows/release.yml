@@ -1,42 +1,115 @@
 name: Release
 
-env:
-  NUGET_API_KEY: ${{secrets.NUGET_API_KEY}}
-
 on:
   push:
     tags:
       - '*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: NuGet package version to publish (use a prerelease suffix for testing)
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  release-and-publish-package:
+  build:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'ant-design-blazor'
-
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - name: Setup .NET SDKs
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            3.1.x
             5.0.x
             6.0.x
             7.0.x
             8.0.x
             9.0.x
+            10.0.x
+            11.0.x
 
-      - uses: actions/setup-node@v1
+      - uses: actions/setup-node@v4
         with:
-          node-version: '10.x'
+          node-version: 10.x
 
-      - name: Package and publish to Nuget📦
+      - name: Build ProLayout
         run: |
-          VERSION=`git describe --tags`
-          echo "Publishing Version: ${VERSION}"
           npm install
-          dotnet build
-          rm -rf ./node_modules
-          dotnet pack src/layout/src/AntDesign.ProLayout.csproj /p:PackageVersion=$VERSION -c Release -o publish
-          dotnet nuget push publish/*.nupkg -s https://api.nuget.org/v3/index.json -k $NUGET_API_KEY --skip-duplicate
+          dotnet restore src/layout/src/AntDesign.ProLayout.csproj
+          dotnet build src/layout/src/AntDesign.ProLayout.csproj -c Release --no-restore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: src/layout/src/bin/Release/
+          if-no-files-found: error
+          retention-days: 5
+
+  pack:
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.repository_owner == 'ant-design-blazor'
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Resolve package version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          TAG_VERSION: ${{ github.ref_name }}
+        run: |
+          VERSION="${REQUESTED_VERSION:-$TAG_VERSION}"
+          test -n "$VERSION"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Packing AntDesign.ProLayout $VERSION"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output
+          path: src/layout/src/bin/Release
+
+      - name: Pack NuGet package
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          dotnet restore src/layout/src/AntDesign.ProLayout.csproj
+          dotnet pack src/layout/src/AntDesign.ProLayout.csproj --no-build -p:PackageVersion="$PACKAGE_VERSION" -c Release -o publish
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: publish/*.nupkg
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: pack
+    if: github.repository_owner == 'ant-design-blazor'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: publish
+
+      - name: NuGet login (OIDC)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish package to NuGet
+        run: dotnet nuget push 'publish/*.nupkg' --source https://api.nuget.org/v3/index.json --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --skip-duplicate
